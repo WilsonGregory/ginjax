@@ -8,7 +8,7 @@ from typing_extensions import Self
 import jax.numpy as jnp
 import jax
 import jax.random as random
-from jaxtyping import PRNGKeyArray
+from jaxtyping import Array, Float, PRNGKeyArray
 from torch.utils.data import BatchSampler, DataLoader, RandomSampler, SequentialSampler
 
 import ginjax.geometric as geom
@@ -38,11 +38,9 @@ def read_one_h5(
     returns:
         density, pressure, and velocity fields
     """
-    density = jax.device_put(jnp.array(data_dict["density"][traj_idxs][()]), jax.devices("cpu")[0])
+    density = jnp.array(data_dict["density"][traj_idxs][()], device=jax.devices("cpu")[0])
 
-    pressure = jax.device_put(
-        jnp.array(data_dict["pressure"][traj_idxs][()]), jax.devices("cpu")[0]
-    )
+    pressure = jnp.array(data_dict["pressure"][traj_idxs][()], device=jax.devices("cpu")[0])
     if len(density) == 0:
         density_pressure = jnp.zeros((0, 2 * density.shape[1]) + density.shape[2:])
     else:
@@ -55,9 +53,7 @@ def read_one_h5(
 
     velocities = []
     for vkey in ["Vx", "Vy", "Vz"][:D]:
-        velocities.append(
-            jax.device_put(jnp.array(data_dict[vkey][traj_idxs][()]), jax.devices("cpu")[0])
-        )
+        velocities.append(jnp.array(data_dict[vkey][traj_idxs][()], device=jax.devices("cpu")[0]))
 
     velocity = jnp.stack(velocities, axis=-1)
 
@@ -69,6 +65,67 @@ def read_one_h5(
         velocity.shape[1],
         past_steps,
         rollout_steps,
+    )
+
+    return X, Y
+
+
+def read_h5_windows(
+    D: int,
+    is_torus: bool,
+    past_steps: int,
+    rollout_steps: int,
+    data_dict: h5py.File,
+    traj_idxs: np.ndarray,
+    start_idxs: np.ndarray,
+) -> tuple[geom.MultiImage, geom.MultiImage]:
+    """
+    Read only the timesteps needed for each sample, rather than whole trajectories. Sample i is
+    trajectory traj_idxs[i], timesteps start_idxs[i] to start_idxs[i] + past_steps + rollout_steps.
+    Each read is a single contiguous slice, so it avoids h5py fancy indexing. Data stays in numpy
+    until the final conversion to jax arrays.
+
+    args:
+        D: the dimension of the space
+        is_torus: whether the data is periodic
+        past_steps: number of input timesteps per sample
+        rollout_steps: number of output timesteps per sample
+        data_dict: the open hdf5 file
+        traj_idxs: trajectory index of each sample, shape (batch,)
+        start_idxs: first timestep of each sample, shape (batch,)
+
+    returns:
+        X and Y MultiImages with the same layout as read_one_h5 followed by get_subset:
+            (0,0): (batch,2*steps,spatial) with channels [density steps, pressure steps]
+            (1,0): (batch,steps,spatial,D)
+    """
+    window = past_steps + rollout_steps
+
+    def read(key: str) -> Float[Array, "batch timesteps spatial"]:
+        dset = data_dict[key]
+        samples_ls = [np.array(dset[t, s : s + window][()]) for t, s in zip(traj_idxs, start_idxs)]
+        return jnp.array(np.stack(samples_ls), device=jax.devices("cpu")[0])
+
+    density = read("density")
+    pressure = read("pressure")
+    # (batch,window,spatial,D)
+    velocity = jnp.stack([read(vkey) for vkey in ["Vx", "Vy", "Vz"][:D]], axis=-1)
+
+    X = geom.MultiImage(
+        {
+            ((), 0): jnp.concatenate([density[:, :past_steps], pressure[:, :past_steps]], axis=1),
+            ((False,), 0): velocity[:, :past_steps],
+        },
+        D,
+        is_torus,
+    )
+    Y = geom.MultiImage(
+        {
+            ((), 0): jnp.concatenate([density[:, past_steps:], pressure[:, past_steps:]], axis=1),
+            ((False,), 0): velocity[:, past_steps:],
+        },
+        D,
+        is_torus,
     )
 
     return X, Y
@@ -164,7 +221,7 @@ class CFDDatasetLazy(ml.MultiImageDataset):
         self.idx_shift = idx_shift
         self.past_steps = past_steps
         self.rollout_steps = rollout_steps
-        self.samples_per_traj = 21 - args.past_steps
+        self.samples_per_traj = 21 - (past_steps + rollout_steps - 1)
 
         self.data_dict = open_hdf5(D, data_dir, mach1)
 
@@ -188,26 +245,24 @@ class CFDDatasetLazy(ml.MultiImageDataset):
 
         # TODO: may be a way to do this better with a memory mask
 
+        # sorted so reads walk through the file in order
         idxs = np.sort(np.array(idx))
         shifted_idxs = idxs + self.idx_shift * self.samples_per_traj
 
-        # select only the trajectories that we need
-        # get the idxs and counts of the trajectories, e.g. [14,15,35,171] -> [0,2,11], [2,1,1]
-        traj_idxs, idxs_counts = np.unique(
-            shifted_idxs // self.samples_per_traj, return_counts=True
+        # New approach: read only the timesteps each sample needs.
+        # e.g. with samples_per_traj=16, [14,15,35,171] -> trajectories [0,0,2,10], starts [14,15,3,11]
+        traj_idxs = shifted_idxs // self.samples_per_traj
+        start_idxs = shifted_idxs % self.samples_per_traj
+
+        X, Y = read_h5_windows(
+            self.D,
+            self.is_torus,
+            self.past_steps,
+            self.rollout_steps,
+            self.data_dict,
+            traj_idxs,
+            start_idxs,
         )
-
-        X, Y = read_one_h5(
-            self.D, self.is_torus, self.past_steps, self.rollout_steps, self.data_dict, traj_idxs
-        )
-
-        # get the row numbers of loaded data, e.g. [14,15,35,171] -> [0,0,1,2]
-        row_numbers = np.repeat(np.arange(len(traj_idxs)), idxs_counts)
-        # get the corrected full indices [14,15,35,171] % 17 + [0,0,1,2]*17
-        samples_idxs = idxs % self.samples_per_traj + row_numbers * self.samples_per_traj
-        samples_idxs = jnp.array(samples_idxs)
-
-        X, Y = X.get_subset(samples_idxs), Y.get_subset(samples_idxs)
 
         if self.use_devices:
             X, Y = X.reshape_pmap(self.devices), Y.reshape_pmap(self.devices)
@@ -255,19 +310,22 @@ def get_data(
         input and output pairs of multi images for train, val, and test, plus data generation time
             for train
     """
+    n_val_offset = max(n_val, 32)
     if D == 2:
         train_dataset = CFDDataset(D, n_train, 0, past_steps, 1, data_dir, mach1)
         val_dataset = CFDDataset(D, n_val, n_train, past_steps, 1, data_dir, mach1)
-        test_dataset = CFDDataset(D, n_test, n_train + n_test, past_steps, 1, data_dir, mach1)
+        test_dataset = CFDDataset(D, n_test, n_train + n_val_offset, past_steps, 1, data_dir, mach1)
         test_rollout_dataset = CFDDataset(
-            D, n_test, n_train + n_test, past_steps, rollout_steps, data_dir, mach1
+            D, n_test, n_train + n_val_offset, past_steps, rollout_steps, data_dir, mach1
         )
     elif D == 3:
         train_dataset = CFDDatasetLazy(D, n_train, 0, past_steps, 1, data_dir, mach1)
         val_dataset = CFDDatasetLazy(D, n_val, n_train, past_steps, 1, data_dir, mach1)
-        test_dataset = CFDDatasetLazy(D, n_test, n_train + n_test, past_steps, 1, data_dir, mach1)
+        test_dataset = CFDDatasetLazy(
+            D, n_test, n_train + n_val_offset, past_steps, 1, data_dir, mach1
+        )
         test_rollout_dataset = CFDDatasetLazy(
-            D, n_test, n_train + n_test, past_steps, rollout_steps, data_dir, mach1
+            D, n_test, n_train + n_val_offset, past_steps, rollout_steps, data_dir, mach1
         )
     else:
         raise ValueError(f"cfd_anyd::get_data: expects D=2,3, but got D={D}")
@@ -311,12 +369,15 @@ def handleArgs() -> argparse.Namespace:
     """
     CUDA_VISIBLE_DEVICES=4,5 time python3 -m scripts.cfd_anyd \
     --data /data/wgregor4/pdebench/ --n-train 128 --n-val 32 --n-test 32 -t 5 \
-    --mach1 \
-    --model-dir /data/wgregor4/runs/cfd_anyd/ 
-    
-    --rescale-list spin_embed,nepo \
+    --model-dir /data/wgregor4/runs/cfd_anyd/ \
     --results-dir /data/wgregor4/runs/cfd_anyd/ \
     --images-dir /data/wgregor4/images/pdebench/cfd_anyd/cfd_
+
+    --results-dir /data/wgregor4/runs/cfd_anyd_mach1results/ \
+    --images-dir /data/wgregor4/images/pdebench/cfd_anyd/cfd_mach1_
+    --mach1 \
+    
+    # TODO: Need different results files for mach1
     """
     parser = utils.get_common_parser()
     parser.add_argument(
@@ -333,9 +394,9 @@ def handleArgs() -> argparse.Namespace:
     )
     parser.add_argument(
         "--rescale-list",
-        help="the types of rescalings to do, defaults to spin_embed, for ablations do spin_embed,copy,zeros",
+        help="the types of rescalings to do, defaults to nepo, for ablations do nepo,copy,zeros",
         type=lambda s: s.split(","),
-        default="spin_embed",
+        default="nepo",
     )
     parser.add_argument(
         "--past-steps", help="number of past steps to use as input", type=int, default=4
@@ -523,17 +584,17 @@ for D in full_D_range:
                     ),
                     {},
                     {
-                        "lr": {3: {0: 1e-2, 1: 5e-3, 4: 1e-3, 8: 1e-3, 32: 5e-3}},
+                        "lr": {3: {0: 1e-2, 1: 5e-3, 4: 1e-3, 8: 1e-3, 32: 1e-3}},
                         **baseline_kwargs,
                     },
                     {},
                 ),
                 (
                     anyd_helpers.ModelLabel(f"LastStepIdentity{mach1_str}", "Persistence", trial),
-                    models.LastStepIdentity(D, 1),
+                    models.LastStepIdentity(D, args.past_steps),
                     {},
                     {  # needs an lr so it doesn't break, but nothing is learned
-                        "lr": {2: {0: 1e-3, 1: 1e-3, 4: 1e-3, 8: 1e-3, 32: 1e-3, 128: 1e-3}},
+                        "lr": {3: {0: 1e-3, 1: 1e-3, 4: 1e-3, 8: 1e-3, 32: 1e-3}},
                         **baseline_kwargs,
                     },
                     {},

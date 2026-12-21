@@ -285,8 +285,8 @@ def handleArgs() -> argparse.Namespace:
     --train-D-range 1 --test-D-range 2 -t 5 \
     --model-dir /data/wgregor4/runs/heat_equation/ \
     --results-dir /data/wgregor4/runs/heat_equation/ \
-    --images-dir /data/wgregor4/images/heat_equation/heat_
-
+    --images-dir /data/wgregor4/images/heat_equation/heat_ 
+    
     --rescale-list nepo,copy,zeros \
     """
     parser = utils.get_common_parser()
@@ -513,21 +513,40 @@ for D in full_D_range:
                     },
                     {},
                 ),
-                (  # this model performs kinda poorly, at best 55% error. TODO: Try 64_4 again
-                    anyd_helpers.ModelLabel(f"FNO128_8_modes8{anisotropy_str}", "FNO", trial),
+                # (
+                #     anyd_helpers.ModelLabel(f"FNO128_8_modes8{anisotropy_str}", "FNO", trial),
+                #     models.FNOWrapper(
+                #         D,
+                #         input_keys,
+                #         output_keys,
+                #         128,
+                #         8,
+                #         (8,) * D,
+                #         normalization=None,
+                #         key=subkeys[1],
+                #     ),
+                #     {},
+                #     {
+                #         "lr": {2: {0: 1e-3, 1: 1e-3, 4: 1e-3, 8: 1e-3, 32: 1e-3, 128: 5e-3}},
+                #         **baseline_kwargs,
+                #     },
+                #     {},
+                # ),
+                (
+                    anyd_helpers.ModelLabel(f"FNO64_4_modes8{anisotropy_str}", "FNO", trial),
                     models.FNOWrapper(
                         D,
                         input_keys,
                         output_keys,
-                        128,
-                        8,
+                        64,
+                        4,
                         (8,) * D,
                         normalization=None,
                         key=subkeys[1],
                     ),
                     {},
                     {
-                        "lr": {2: {0: 1e-3, 1: 1e-3, 4: 1e-3, 8: 1e-3, 32: 1e-3, 128: 5e-3}},
+                        "lr": {2: {0: 5e-3, 1: 5e-3, 4: 5e-3, 8: 5e-3, 32: 5e-3, 128: 5e-3}},
                         **baseline_kwargs,
                     },
                     {},

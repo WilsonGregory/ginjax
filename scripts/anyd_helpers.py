@@ -174,6 +174,119 @@ def plot_multi_image(
     plt.close(fig)
 
 
+def plot_results_one_loss(
+    loss_enum: geom.Losses,
+    rollout: bool,
+    test_D: int,
+    results_dict: dict[ModelLabel, Float[Array, "n_trials n_tune_range ..."]],
+    train_flops: dict[ModelLabel, float],
+    n_components: int,
+    rollout_steps: int,
+    n_tune_range: tuple[int, ...],
+    x_axis_type: Literal["ntune", "gflops"],
+    saveloc: str,
+    title: str,
+    middle_metric: Literal["mean", "median"] = "mean",
+    include_points: bool = False,
+) -> None:
+    linestyles = ["solid", "dotted", "dashed", "dashdot"]
+    colors = ["b", "g", "r", "c", "m", "y"]
+
+    _, ax = plt.subplots(figsize=(8, 6))  # figsize is (cols,rows)
+    assert isinstance(ax, Axes)
+    for i, (model_label, results_arr) in enumerate(results_dict.items()):
+        if rollout:
+            # (n_trials,n_tune_range)
+            results_arr = jnp.mean(results_arr, axis=-1)
+
+        if x_axis_type == "ntune":
+            x_axis = range(len(n_tune_range))
+        elif x_axis_type == "gflops":
+            x_axis = jnp.mean(train_flops[model_label], axis=0) / 1_000_000_000
+            print("Gigaflops", x_axis)
+
+        if middle_metric == "mean":
+            # take the mean over trials
+            middle_result = jnp.mean(results_arr, axis=0)
+            stdev = jnp.std(results_arr, axis=0)
+            lower_bound = middle_result - stdev
+            upper_bound = middle_result + stdev
+        elif middle_metric == "median":
+            middle_result = jnp.median(results_arr, axis=0)
+            lower_bound = jnp.quantile(results_arr, 0.25, axis=0)
+            upper_bound = jnp.quantile(results_arr, 0.75, axis=0)
+
+        print(model_label, middle_result)
+
+        if loss_enum is geom.Losses.COMPONENT_L2_REL:
+            continue
+
+        if model_label.get_display_name() == "Persistence":
+            ax.axhline(
+                float(jnp.mean(middle_result)),
+                linestyle="dashed",
+                label=model_label.get_display_name(),
+                color=colors[i % len(colors)],
+            )
+        else:
+            ax.plot(
+                x_axis,
+                middle_result,
+                marker="x",
+                linestyle=linestyles[i % len(linestyles)],
+                label=model_label.get_display_name(),
+                color=colors[i % len(colors)],  # was i, currently only model
+            )
+            # plot bounds range
+            ax.fill_between(
+                x_axis,
+                lower_bound,
+                upper_bound,
+                color=colors[i % len(colors)],
+                alpha=0.2,
+            )
+
+            if include_points:
+                for results_trial in results_arr:
+                    ax.scatter(
+                        x_axis,
+                        results_trial,
+                        marker=".",
+                        color=colors[i % len(colors)],
+                    )
+
+    ax.legend(fontsize=12)
+
+    if loss_enum == geom.Losses.L2_REL or loss_enum == geom.Losses.COMPONENT_L2_REL:
+        ylabel = "Relative error (%)"
+    elif loss_enum == geom.Losses.SMSE:
+        ylabel = "L2 error"
+    else:
+        raise ValueError(f"plot_results: loss_enum={loss_enum}")
+
+    ax.set_ylabel(ylabel, fontsize=24)
+    ax.set_yscale("log")
+    if x_axis_type == "ntune":
+        ax.set_xticks(range(len(n_tune_range)), [str(x) for x in n_tune_range])
+        ax.set_xlabel("Number of tuning points", fontsize=24)
+    elif x_axis_type == "gflops":
+        ax.set_xlabel("Gigaflops", fontsize=24)
+
+        # ax.set_xlabel("Gigaflops (log(1+x) scale)", fontsize=24)
+        # ax.set_xscale("log")  # Use this for the heat equation with FNO
+
+    title = f"{title} (Rollout {rollout_steps})" if rollout else title
+    ax.set_title(title, fontsize=24)
+
+    plt.xticks(fontsize=12)
+    plt.yticks(fontsize=12)
+    rollout_str = f"rollout{rollout_steps}_" if rollout else ""
+    plt.savefig(
+        f"{saveloc}warmstart_plot_{rollout_str}{x_axis_type}_{middle_metric}_{test_D}D_{loss_enum.name}.png"
+    )
+    plt.close()
+
+
 def plot_results(
     test_D: int,
     grouped_results: dict[ModelLabel, Float[Array, "n_trials n_tune_range n_results"]],
@@ -216,112 +329,82 @@ def plot_results(
     n_one_step_results = sum([n_results_per_loss[loss.name] for loss in losses])
     n_rollout_results = sum([n_results_per_loss[loss.name] * rollout_steps for loss in losses])
 
-    linestyles = ["solid", "dotted", "dashed", "dashdot"]
-    colors = ["b", "g", "r", "c", "m", "y"]
+    one_step_dict = {}
+    rollout_dict = {}
+    train_flops = {}
+
+    # reorganize the results by loss, then by model
     error_idx = 0
     for loss_enum in losses:
-        print(f"~~~~~~~~~~~~~ {loss_enum.name} ~~~~~~~~~~~~~")
+        one_step_dict[loss_enum] = {}
+        rollout_dict[loss_enum] = {}
 
-        # do them individually
-        _, ax = plt.subplots(figsize=(8, 6))  # figsize is (cols,rows)
-        assert isinstance(ax, Axes)
-        for i, (model_label, results_arr) in enumerate(grouped_results.items()):
+        for model_label, results_arr in grouped_results.items():
             one_step_results = results_arr[..., :n_one_step_results]
-            rollout_results = results_arr[..., n_one_step_results:n_rollout_results]
+            rollout_results = results_arr[
+                ..., n_one_step_results : n_one_step_results + n_rollout_results
+            ]
+            # n_trials, n_tune_range, 2+n_compnents, rollout_steps
+            rollout_results = rollout_results.reshape(
+                rollout_results.shape[:-1] + (-1, rollout_steps)
+            )
+
+            if loss_enum is geom.Losses.COMPONENT_L2_REL:
+                one_step_dict[loss_enum][model_label] = one_step_results[
+                    ..., error_idx : error_idx + n_components
+                ]
+
+                rollout_dict[loss_enum][model_label] = rollout_results[
+                    ..., error_idx : error_idx + n_components, :
+                ]
+            else:
+                one_step_dict[loss_enum][model_label] = one_step_results[..., error_idx]
+                rollout_dict[loss_enum][model_label] = rollout_results[..., error_idx, :]
+
             # train_time = results_arr[..., -2]  # unused
-            train_gflops = results_arr[..., -1]
-
-            if x_axis_type == "ntune":
-                x_axis = range(len(n_tune_range))
-            elif x_axis_type == "gflops":
-                x_axis = jnp.mean(train_gflops, axis=0) / 1_000_000
-                print("Gigaflops", x_axis)
-
-            if loss_enum is geom.Losses.COMPONENT_L2_REL:
-                one_step_results = one_step_results[..., error_idx : error_idx + n_components]
-            else:
-                one_step_results = one_step_results[..., error_idx]
-
-            if middle_metric == "mean":
-                # take the mean over trials
-                middle_result = jnp.mean(one_step_results, axis=0)
-                stdev = jnp.std(one_step_results, axis=0)
-                lower_bound = middle_result - stdev
-                upper_bound = middle_result + stdev
-            elif middle_metric == "median":
-                middle_result = jnp.median(one_step_results, axis=0)
-                lower_bound = jnp.quantile(one_step_results, 0.25, axis=0)
-                upper_bound = jnp.quantile(one_step_results, 0.75, axis=0)
-
-            print(model_label, middle_result)
-
-            if loss_enum is geom.Losses.COMPONENT_L2_REL:
-                continue
-
-            if model_label.get_display_name() == "Persistence":
-                ax.axhline(
-                    float(jnp.mean(middle_result)),
-                    linestyle="dashed",
-                    label=model_label.get_display_name(),
-                    color=colors[i % len(colors)],
-                )
-            else:
-                ax.plot(
-                    x_axis,
-                    middle_result,
-                    marker="x",
-                    linestyle=linestyles[i % len(linestyles)],
-                    label=model_label.get_display_name(),
-                    color=colors[i % len(colors)],  # was i, currently only model
-                )
-                # plot bounds range
-                ax.fill_between(
-                    x_axis,
-                    lower_bound,
-                    upper_bound,
-                    color=colors[i % len(colors)],
-                    alpha=0.2,
-                )
-
-                if include_points:
-                    for results_trial in one_step_results:
-                        ax.scatter(
-                            x_axis,
-                            results_trial,
-                            marker=".",
-                            color=colors[i % len(colors)],
-                        )
-
-        ax.legend(fontsize=12)
-
-        if loss_enum == geom.Losses.L2_REL or loss_enum == geom.Losses.COMPONENT_L2_REL:
-            ylabel = "Relative error (%)"
-        elif loss_enum == geom.Losses.SMSE:
-            ylabel = "L2 error"
-        else:
-            raise ValueError(f"plot_results: loss_enum={loss_enum}")
-
-        ax.set_ylabel(ylabel, fontsize=24)
-        ax.set_yscale("log")
-        if x_axis_type == "ntune":
-            ax.set_xticks(range(len(n_tune_range)), [str(x) for x in n_tune_range])
-            ax.set_xlabel("Number of tuning points", fontsize=24)
-        elif x_axis_type == "gflops":
-            ax.set_xlabel("Gigaflops", fontsize=24)
-
-        ax.set_title(title, fontsize=24)
-
-        plt.xticks(fontsize=12)
-        plt.yticks(fontsize=12)
-        plt.savefig(
-            f"{saveloc}warmstart_plot_{x_axis_type}_{middle_metric}_{test_D}D_{loss_enum.name}.png"
-        )
-        plt.close()
+            train_flops[model_label] = results_arr[..., -1]
 
         if loss_enum is geom.Losses.COMPONENT_L2_REL:
             error_idx += n_components
         else:
             error_idx += 1
+
+    for loss_enum in losses:
+        print(f"~~~~~~~~~~~~~ {loss_enum.name} ~~~~~~~~~~~~~")
+
+        plot_results_one_loss(
+            loss_enum,
+            False,  # rollout
+            test_D,
+            one_step_dict[loss_enum],
+            train_flops,
+            n_components,
+            rollout_steps,
+            n_tune_range,
+            x_axis_type,
+            saveloc,
+            title,
+            middle_metric,
+            include_points,
+        )
+
+        if rollout_steps > 1:
+            # now plot them for rollout
+            plot_results_one_loss(
+                loss_enum,
+                True,  # rollout
+                test_D,
+                rollout_dict[loss_enum],
+                train_flops,
+                n_components,
+                rollout_steps,
+                n_tune_range,
+                x_axis_type,
+                saveloc,
+                title,
+                middle_metric,
+                include_points,
+            )
 
 
 def generate_filters(
@@ -462,9 +545,16 @@ def train_model(
             "burgers",
         )
 
-    spatial_dims = train_dataloader.dataset.get_spatial_dims()
+    if L > 0:
+        dummy_input = next(iter(train_dataloader))[0]
+        assert isinstance(dummy_input, geom.MultiImage)
+        # remove gpu axis, then batch axis
+        one_input = dummy_input.get_one(keepdims=False).get_one(keepdims=False)
+        flops = trained_model.get_flops(one_input, batch_stats)  # flops per sample
+    else:
+        flops = 0
+
     # flops/sample * number of samples * epochs
-    flops = trained_model.get_flops(**{"spatial_dims": spatial_dims})
     total_train_flops = flops * L * epochs
 
     return trained_model, train_time, total_train_flops
@@ -511,10 +601,7 @@ def train_all_models(
             tune_L=L if kwargs_idx != 0 else model_label.tune_L,
         )
 
-        if lr_range is None:
-            lr_range = [kwargs["lr"][train_D][n_points]]
-
-        for lr in lr_range:
+        for lr in [kwargs["lr"][train_D][n_points]] if lr_range is None else lr_range:
             _kwargs = {
                 **kwargs,
                 "lr": lr,
@@ -764,22 +851,19 @@ def eval(
     model_list: Sequence[tuple[ModelLabel, models.MultiImageModule, dict, dict, dict, float, int]],
     losses: list[geom.Losses],
     n_components: int,
-    past_steps: int,
-    rollout_steps: int,
+    mapper: ml.Mapper,
+    autoregressive_mapper: ml.Mapper,
 ) -> dict[ModelLabel, Float[Array, "n_trials n_results"]]:
     """
     Evaluate the models against the test dataset, then stack each model by trials.
     """
-    autoregressive_mapper = AutoregressiveMapper(
-        losses, eps=1e-9, past_steps=past_steps, rollout_steps=rollout_steps
-    )
     models_dict = {}
     for model_label, model, _, _, _, train_time, train_flops in model_list:
         # (losses,)
-        one_step_results = ml.map_loss_in_batches_dl(ml.Mapper(losses, eps=1e-9), model, test_dl)
+        print(f"\nEval {model_label}:")
+        one_step_results = ml.map_loss_in_batches_dl(mapper, model, test_dl)
         rollout_results = ml.map_loss_in_batches_dl(autoregressive_mapper, model, test_rollout_dl)
 
-        print(f"\nEval {model_label}:")
         i = 0
         for loss_enum in losses:
             if loss_enum is geom.Losses.SMSE:
@@ -889,6 +973,11 @@ def run_anyd(
     if pretrain_lr:
         return
 
+    mapper = ml.Mapper(eval_losses, eps=1e-9)
+    autoregressive_mapper = AutoregressiveMapper(
+        eval_losses, eps=1e-9, past_steps=args.past_steps, rollout_steps=args.rollout_steps
+    )
+
     # evaluate the models
     print("Tune and evaluate the models!")
     for test_D in test_D_range:
@@ -926,8 +1015,8 @@ def run_anyd(
                         baseline_trained_models,
                         eval_losses,
                         n_components[test_D],
-                        args.past_steps,
-                        args.rollout_steps,
+                        mapper,
+                        autoregressive_mapper,
                     ),
                 }
 
@@ -956,8 +1045,8 @@ def run_anyd(
                             finetuned_models,
                             eval_losses,
                             n_components[test_D],
-                            args.past_steps,
-                            args.rollout_steps,
+                            mapper,
+                            autoregressive_mapper,
                         ),
                     }
 

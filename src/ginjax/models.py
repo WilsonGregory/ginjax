@@ -199,12 +199,20 @@ class MultiImageModule(eqx.Module):
         """
         return x, aux_data
 
-    def get_flops(self: Self, **kwargs) -> int:
+    def get_flops(
+        self: Self, dummy_data: geom.MultiImage, dummy_aux_data: eqx.nn.State | None = None
+    ) -> int:
         """
         An estimate of the number of flops for one forward pass of one sample through the model.
-        TODO: Swap to XLA compiled flops calculation, like the FNO model.
+        Following
+        https://github.com/paulgekeler/neojax/blob/e2ce4374e44039c3746f51757c6533fe4ccd9b36/neojax/models/baseno.py#L235
         """
-        raise NotImplementedError(f"{self.__class__}::get_flops: Not implemented.")
+        # filter_jit is a wrapper -> ensure we get the underlying object
+        # then get jax.stages.Lowered from equinox.Lowered
+        lowered = eqx.filter_jit(self).lower(dummy_data, dummy_aux_data).lowered
+        compiled = lowered.compile()
+        cost_analysis = compiled.cost_analysis()
+        return cost_analysis["flops"]
 
 
 def get_scaled_filters(D: int, filter_block: jax.Array, weights: jax.Array) -> jax.Array:
@@ -1410,23 +1418,6 @@ class ConvBlock(MultiImageModule):
 
         return x, batch_stats
 
-    def get_flops(self: Self, **kwargs) -> int:
-        flops = 0
-        spatial_size = math.prod(kwargs["spatial_dims"])
-        flops += self.conv.get_flops(**kwargs)
-        flops += 0 if self.group_norm is None else self.group_norm.get_flops(**kwargs)
-        flops += 0 if self.batch_norm is None else self.batch_norm.get_flops(**kwargs)
-
-        if isinstance(self.nonlinearity, layers.VectorNeuronNonlinear):
-            flops += self.nonlinearity.get_flops(**kwargs)
-        else:
-            assert isinstance(self.conv, layers.LayerWrapper)
-            conv = next(iter(self.conv.modules.values()))
-            assert isinstance(conv, eqx.nn.Conv)
-            flops += spatial_size * conv.out_channels
-
-        return flops
-
 
 class UNet(AnyDimensionalModel):
     """
@@ -1746,55 +1737,6 @@ class UNet(AnyDimensionalModel):
             out = geom.MultiImage.from_scalar_multi_image(x, self.output_keys)
 
         return out, batch_stats
-
-    def get_flops(self: Self, **kwargs) -> int:
-        flops = 0
-
-        out_keys = None
-        for layer in self.embedding:
-            flops += layer.get_flops(**kwargs)
-            if isinstance(layer.conv, layers.ConvContract):
-                out_keys = layer.conv.target_keys
-            elif isinstance(layer.conv, layers.LayerWrapper):
-                conv = next(iter(layer.conv.modules.values()))
-                assert isinstance(conv, eqx.nn.Conv)
-                out_keys = geom.Signature(((((), 0), conv.out_channels),))
-            else:
-                raise NotImplementedError(
-                    f"Unet::get_flops: layer.conv is {type(layer.conv)}, not implemented."
-                )
-
-        spatial_dims_curr = kwargs["spatial_dims"]
-        for max_pool_layer, conv_blocks in self.downsample_blocks:
-            flops += max_pool_layer.get_flops(**{**kwargs, "input_keys": out_keys})
-            spatial_dims_curr = tuple(x / 2 for x in spatial_dims_curr)
-            kwargs = {**kwargs, "spatial_dims": spatial_dims_curr}
-
-            for layer in conv_blocks:
-                flops += layer.get_flops(**kwargs)
-                if isinstance(layer.conv, layers.ConvContract):
-                    out_keys = layer.conv.target_keys
-                elif isinstance(layer.conv, layers.LayerWrapper):
-                    conv = next(iter(layer.conv.modules.values()))
-                    assert isinstance(conv, eqx.nn.Conv)
-                    out_keys = geom.Signature(((((), 0), conv.out_channels),))
-                else:
-                    raise NotImplementedError(
-                        f"Unet::get_flops: layer.conv is {type(layer.conv)}, not implemented."
-                    )
-
-        for upsample_layer, conv_blocks in self.upsample_blocks:
-            flops += upsample_layer.get_flops(**kwargs)
-
-            spatial_dims_curr = tuple(x * 2 for x in spatial_dims_curr)
-            kwargs = {**kwargs, "spatial_dims": spatial_dims_curr}
-
-            for layer in conv_blocks:
-                flops += layer.get_flops(**kwargs)
-
-        flops += self.decode.get_flops(**kwargs)
-
-        return flops
 
 
 class DilResNet(AnyDimensionalModel):
@@ -2603,7 +2545,9 @@ class LastStepIdentity(AnyDimensionalModel):
 
         return out.combine_axes([0, 1]), batch_stats
 
-    def get_flops(self: Self, **kwargs) -> int:
+    def get_flops(
+        self: Self, dummy_data: geom.MultiImage, dummy_aux_data: eqx.nn.State | None = None
+    ) -> int:
         return 0
 
 
@@ -2762,12 +2706,3 @@ class FNOWrapper(MultiImageModule):
         out = geom.MultiImage.from_scalar_multi_image(out, self.output_keys)
 
         return out, batch_stats
-
-    def get_flops(self: Self, **kwargs) -> int:
-        in_channels = sum([(self.D ** len(k)) * in_c for (k, _), in_c in self.input_keys])
-        spatial_dims = kwargs["spatial_dims"]
-        dummy_inputs = jnp.ones((in_channels,) + spatial_dims)
-        _, summary = self.fno.profile_compile(dummy_inputs)  # type: ignore
-        flops = summary["compiled_cost_analysis"]["flops"]
-
-        return flops

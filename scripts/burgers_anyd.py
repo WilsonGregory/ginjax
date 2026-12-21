@@ -309,7 +309,7 @@ def get_data(
 
 def handleArgs() -> argparse.Namespace:
     """
-    CUDA_VISIBLE_DEVICES=2,3 time python3 -m scripts.burgers_anyd \
+    CUDA_VISIBLE_DEVICES=4,5 time python3 -m scripts.burgers_anyd \
     --data /data/wgregor4/apebench/burgers/ --n-train 8 --n-val 8 --n-test 8 \
     -t 5 \
     --model-dir /data/wgregor4/runs/burgers_anyd/ \
@@ -563,7 +563,7 @@ for D in full_D_range:
                     models.LastStepIdentity(D, 1),
                     {},
                     {  # needs an lr so it doesn't break, but nothing is learned
-                        "lr": {2: {0: 1e-3, 1: 1e-3, 4: 1e-3, 8: 1e-3, 32: 1e-3, 128: 1e-3}},
+                        "lr": {3: {0: 1e-3, 1: 1e-3, 4: 1e-3, 8: 1e-3, 32: 1e-3, 128: 1e-3}},
                         **baseline_kwargs,
                     },
                     {},

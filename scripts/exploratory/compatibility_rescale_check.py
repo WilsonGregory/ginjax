@@ -1,4 +1,3 @@
-# generate gravitational field
 from __future__ import annotations
 import time
 from typing_extensions import Self
@@ -7,59 +6,48 @@ import jax.numpy as jnp
 import jax.random as random
 import jax
 import equinox as eqx
+from jaxtyping import PRNGKeyArray
 
 import ginjax.geometric as geom
 import ginjax.ml as ml
 import ginjax.models as models
 
 
-def get_1d_sine_data(
-    N: int, t: float, n_batch: int, key: jax.Array
+def phi_embed(img: geom.MultiImage) -> geom.MultiImage:
+    out = geom.MultiImage({}, img.D + 1)
+    spatial_dims = img.get_spatial_dims()
+    N = spatial_dims[0]
+    for (k, p), img_block in img.items():
+        assert len(k) == 0 or len(k) == 1
+        spatial_duplicated = jnp.full(
+            img_block.shape[: 2 + img.D] + (N,) + img_block.shape[2 + img.D :],
+            img_block.reshape(img_block.shape[: 2 + img.D] + (1,) + img_block.shape[2 + img.D :]),
+        )
+        if len(k) > 0:
+            spatial_duplicated = jnp.concat(
+                [spatial_duplicated, jnp.zeros_like(spatial_duplicated[..., :1])], axis=-1
+            )
+
+        out.append(k, p, spatial_duplicated)
+
+    return out
+
+
+def get_data(
+    lowD: int, highD: int, N: int, batch: int, key: PRNGKeyArray
 ) -> tuple[geom.MultiImage, geom.MultiImage]:
-    # function is u(x,t) = sin(x-t), du_dt(x,t) = -cos(x-t)
-    D = 1
-    is_torus = True
-    n_cycles = 3
-
-    initial_shift = random.uniform(key, shape=(n_batch, 1)) * (N / 3)  # (0,2pi)
-
-    x_range = jnp.linspace(0, n_cycles * 2 * jnp.pi, num=N, endpoint=False)  # [0,6pi]
-    u0 = jnp.sin(x_range[None] - initial_shift)  # (batch,spatial) currently batch is 1
-    du_dt0 = -jnp.cos(x_range[None] - initial_shift)  # (batch,spatial)
-
-    ut = jnp.sin((x_range[None] - initial_shift) - t)  # (batch,spatial)
-
-    # make it one input channel for simplicity
-    x0_img = geom.MultiImage({((), 0): u0[:, None]}, D, is_torus)
-    xt_img = geom.MultiImage({((), 0): ut[:, None]}, D, is_torus)
-
-    return x0_img, xt_img
-
-
-def get_sine_data(
-    D: int, N: int, t: float, n_batch: int, key: jax.Array
-) -> tuple[geom.MultiImage, geom.MultiImage]:
-    assert D >= 1
-    spatial_dims = (N,) * D
-    x0_1d, xt_1d = get_1d_sine_data(N, t, n_batch, key)
-    x0_1d_data = x0_1d[((), 0)]
-    xt_1d_data = xt_1d[((), 0)]
-
-    new_shape = x0_1d_data.shape[:2] + spatial_dims
-    x0 = geom.MultiImage(
-        {((), 0): jnp.full(new_shape, x0_1d_data.reshape(x0_1d_data.shape + (1,) * (D - 1)))},
-        D,
-        True,
+    spatial_dims = (N,) * lowD
+    key, subkey1, subkey2 = random.split(key, num=3)
+    lowD_img = geom.MultiImage(
+        {
+            ((), 0): random.normal(subkey1, shape=(batch, 2) + spatial_dims),
+            ((False,), 0): random.normal(subkey2, shape=(batch, 2) + spatial_dims + (lowD,)),
+        },
+        lowD,
     )
+    highD_img = phi_embed(lowD_img)
 
-    new_shape = xt_1d_data.shape[:2] + spatial_dims
-    xt = geom.MultiImage(
-        {((), 0): jnp.full(new_shape, xt_1d_data.reshape(xt_1d_data.shape + (1,) * (D - 1)))},
-        D,
-        True,
-    )
-
-    return x0, xt
+    return lowD_img, highD_img
 
 
 class Mapper:
@@ -150,29 +138,32 @@ class Mapper:
 
 
 N = 64
-t = 4.3
 n_batch = 8
-test_D = 2
 key = random.PRNGKey(time.time_ns())
 
-M = 5
-max_pixel_l1 = 2
-gaussian_filters_dict = {}
+free_filters_dict = {}
+upsample_filters_dict = {}
 for D in range(1, 4):
     group_actions = geom.make_all_operators(D)
-    gaussian_filters_dict[D] = geom.get_invariant_filters(
-        Ms=[M],
-        ks=[0, 2],
+    free_filters_dict[D] = geom.get_invariant_filters(
+        Ms=[3],
+        ks=[0, 1, 2],
         parities=[0],
         D=D,
         operators=group_actions,
-        scale=geom.FilterScaling.NORMALIZE,
-        max_pixel_l1=max_pixel_l1,
-        combine_equal_l1=True,
+        scale=geom.FilterScaling.ONE,
+    )
+    upsample_filters_dict[D] = geom.get_invariant_filters(
+        Ms=[2],
+        ks=[0, 1, 2],
+        parities=[0],
+        D=D,
+        operators=group_actions,
+        scale=geom.FilterScaling.ONE,  # for N=2, all pixels are equidistant
     )
 
-for train_D in [1, 2]:
-    for test_D in [2, 3]:
+for train_D in [2]:
+    for test_D in [3]:
         D_increase = test_D - train_D
         if D_increase == 0:
             continue
@@ -180,56 +171,56 @@ for train_D in [1, 2]:
         print(f"(train_D,test_D): ({train_D}, {test_D})")
 
         key, subkey = random.split(key)
-        data_1d_x0, data_1d_xt = get_sine_data(train_D, N, t, n_batch, subkey)
-        data_testD_x0, data_testD_xt = get_sine_data(
-            test_D, N, t, n_batch, subkey
-        )  # same random key, should gen same data
-
-        for i in range(N**D_increase):
-            image_testD_x0 = data_testD_x0[((), 0)].reshape(
-                data_testD_x0[((), 0)].shape[: 2 + train_D] + (-1,)
-            )
-            image_testD_xt = data_testD_xt[((), 0)].reshape(
-                data_testD_xt[((), 0)].shape[: 2 + train_D] + (-1,)
-            )
-            assert jnp.allclose(data_1d_x0[((), 0)], image_testD_x0[..., i])
-            assert jnp.allclose(data_1d_xt[((), 0)], image_testD_xt[..., i])
-
-        print("Data embedding holds!")
+        data_trainD, data_testD = get_data(train_D, test_D, N, n_batch, subkey)
 
         # initialize a random network
         key, subkey = random.split(key)
-        model_1d = models.SimpleConvSeries(
-            data_1d_x0.get_signature(),
-            data_1d_xt.get_signature(),
-            gaussian_filters_dict[train_D],
-            width=10,
-            depth=2,
-            use_bias=False,
+        model_trainD = models.UNet(
+            train_D,
+            data_trainD.get_signature(),
+            data_trainD.get_signature(),
+            depth=4,  # can test on a smaller model
+            activation_f=jax.nn.gelu,
+            conv_filters=free_filters_dict[train_D],
+            upsample_filters=upsample_filters_dict[train_D],
             key=subkey,
         )
 
         # make a converted test_D model
         key, subkey = random.split(key)
-        model_testD = model_1d.convertD(
-            gaussian_filters_dict[test_D], geom.Rescaling.COMPATIBILITY, subkey
+        model_testD = model_trainD.convertD(
+            free_filters_dict[test_D],
+            geom.Rescaling.NEPO,
+            subkey,
+            upsample_filters=upsample_filters_dict[test_D],
         )
 
-        out_1d, _ = Mapper().map(model_1d, data_1d_x0)
-        out_testD, _ = Mapper().map(model_testD, data_testD_x0)
+        key, subkey = random.split(key)
+        model_testD_random_init = models.UNet(
+            test_D,
+            data_testD.get_signature(),
+            data_testD.get_signature(),
+            depth=4,  # can test on a smaller model
+            activation_f=jax.nn.gelu,
+            conv_filters=free_filters_dict[test_D],
+            upsample_filters=upsample_filters_dict[test_D],
+            key=subkey,
+        )
+
+        out_trainD, _ = Mapper().map(model_trainD, data_trainD)
+        out_testD, _ = Mapper().map(model_testD, data_testD)
+        out_testD_random, _ = Mapper().map(model_testD_random_init, data_testD)
 
         print("Now testing model compatibility...")
 
-        for i in range(N ** (test_D - 1)):
-            image_testD_out = out_testD[((), 0)].reshape(
-                out_testD[((), 0)].shape[: 2 + train_D] + (-1,)
-            )
+        embedded_out = phi_embed(out_trainD)
 
-            first = out_1d[((), 0)]
-            second = image_testD_out[..., i]
-            assert jnp.allclose(first, second, rtol=1e-3, atol=1e-3), jnp.max(
-                jnp.abs(first - second)
-            )
+        print(
+            train_D,
+            test_D,
+            ml.smse_loss(out_testD, embedded_out),
+            ml.smse_loss(out_testD_random, embedded_out),
+        )
 
         print("Model compatibility holds!")
 

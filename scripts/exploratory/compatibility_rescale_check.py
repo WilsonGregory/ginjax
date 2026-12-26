@@ -215,12 +215,8 @@ for train_D in [2]:
 
         embedded_out = phi_embed(out_trainD)
 
-        print(
-            train_D,
-            test_D,
-            ml.smse_loss(out_testD, embedded_out),
-            ml.smse_loss(out_testD_random, embedded_out),
-        )
+        print(f"{train_D}->{test_D} compatible={ml.smse_loss(out_testD, embedded_out)}")
+        print(f"{train_D}->{test_D} random={ml.smse_loss(out_testD_random, embedded_out)}")
 
         print("Model compatibility holds!")
 

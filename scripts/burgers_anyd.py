@@ -27,6 +27,7 @@ def get_data_d(
     convection_coef: float,
     n_timesteps: int,
     subsample: int,  # new
+    future_steps: int,
     n_batch: int,
     key: jax.Array,
     data_dir: pathlib.Path,
@@ -166,7 +167,11 @@ def get_data_d(
 
     constant_fields = geom.MultiImage({}, D, is_torus)
     x0, xt = gc_data.batch_time_series(
-        geom.MultiImage({(1, 0): train_data}, D, is_torus), constant_fields, n_timesteps, 1, 1
+        geom.MultiImage({(1, 0): train_data}, D, is_torus),
+        constant_fields,
+        n_timesteps,
+        1,
+        future_steps,
     )
 
     return x0, xt, data_generation_time
@@ -179,6 +184,7 @@ def get_data(
     convection_coef: float,
     n_timesteps: int,
     subsample: int,  # new
+    rollout_steps: int,
     n_train: int,
     n_val: int,
     n_test: int,
@@ -186,6 +192,7 @@ def get_data(
     key: jax.Array,
     data_dir: str,
 ) -> tuple[
+    DataLoader[ml.MultiImageDataset],
     DataLoader[ml.MultiImageDataset],
     DataLoader[ml.MultiImageDataset],
     DataLoader[ml.MultiImageDataset],
@@ -212,7 +219,7 @@ def get_data(
     """
     data_dir_path = pathlib.Path(data_dir)
 
-    key, subkey1, subkey2, subkey3 = random.split(key, num=4)
+    key, subkey1, subkey2, subkey3, subkey4 = random.split(key, num=5)
     train_x0, train_xt, train_data_time = get_data_d(
         D,
         N,
@@ -220,6 +227,7 @@ def get_data(
         convection_coef,
         n_timesteps,
         subsample,
+        1,
         n_train,
         subkey1,
         data_dir_path / "train",
@@ -240,6 +248,7 @@ def get_data(
         convection_coef,
         n_timesteps,
         subsample,
+        1,
         n_val,
         subkey2,
         data_dir_path / "val",
@@ -258,6 +267,7 @@ def get_data(
         convection_coef,
         n_timesteps,
         subsample,
+        1,
         n_test,
         subkey3,
         data_dir_path / "test",
@@ -269,15 +279,39 @@ def get_data(
         collate_fn=lambda x: x[0],
     )
 
-    return train_dataloader, val_dataloader, test_dataloader, train_data_time
+    test_rollout_x0, test_rollout_xt, _ = get_data_d(
+        D,
+        N,
+        diffusion_coef,
+        convection_coef,
+        n_timesteps,
+        subsample,
+        rollout_steps,
+        n_test,
+        subkey4,
+        data_dir_path / "test",
+    )
+    test_rollout_dataset = ml.MultiImageDataset(test_rollout_x0, test_rollout_xt)
+    test_rollout_dataloader = DataLoader(
+        test_rollout_dataset,
+        sampler=BatchSampler(SequentialSampler(test_rollout_dataset), batch_size, drop_last=True),
+        collate_fn=lambda x: x[0],
+    )
+
+    return (
+        train_dataloader,
+        val_dataloader,
+        test_dataloader,
+        test_rollout_dataloader,
+        train_data_time,
+    )
 
 
 def handleArgs() -> argparse.Namespace:
     """
-    CUDA_VISIBLE_DEVICES=3,4 time python3 -m scripts.burgers_anyd \
+    CUDA_VISIBLE_DEVICES=4,5 time python3 -m scripts.burgers_anyd \
     --data /data/wgregor4/apebench/burgers/ --n-train 8 --n-val 8 --n-test 8 \
     -t 5 \
-    --rescale-list nepo \
     --model-dir /data/wgregor4/runs/burgers_anyd/ \
     --results-dir /data/wgregor4/runs/burgers_anyd/ \
     --images-dir /data/wgregor4/images/apebench/burgers/burgers_
@@ -291,9 +325,9 @@ def handleArgs() -> argparse.Namespace:
     )
     parser.add_argument(
         "--rescale-list",
-        help="the types of rescalings to do, defaults to spin_embed, for ablations do spin_embed,copy,zeros",
+        help="the types of rescalings to do, defaults to spin_embed, for ablations do nepo,copy,zeros",
         type=lambda s: s.split(","),
-        default="spin_embed",
+        default="nepo",
     )
     parser.add_argument(
         "--subsample", help="how much to subsample the trajectories", type=int, default=1
@@ -309,6 +343,12 @@ def handleArgs() -> argparse.Namespace:
     )
     parser.add_argument(
         "--n-timesteps", help="the number of timesteps in each trajectory", type=int, default=50
+    )
+    parser.add_argument(
+        "--past-steps", help="number of past steps to use as input", type=int, default=1
+    )
+    parser.add_argument(
+        "--rollout-steps", help="number of rollout steps during evaluation", type=int, default=10
     )
     parser.add_argument(
         "--residual",
@@ -419,6 +459,7 @@ test_kwargs = {
 print("Define the models!")
 model_list_d = {}
 bl_model_list_d = {}
+n_components = {}
 for D in full_D_range:
     key, subkey = random.split(key)
     train_x0, train_xt, _ = get_data_d(
@@ -428,12 +469,14 @@ for D in full_D_range:
         args.convection_coef,
         args.n_timesteps,
         args.subsample,
+        1,
         args.n_train,
         subkey,
         pathlib.Path(args.data) / "train",
     )
     input_keys = train_x0.get_signature()
     output_keys = train_xt.get_signature()
+    n_components[D] = geom.count_components(D, output_keys)
 
     model_list = []
     for trial in range(args.n_trials):
@@ -441,7 +484,7 @@ for D in full_D_range:
         model_list.extend(
             [
                 (
-                    anyd_helpers.ModelLabel("unetBase_equiv48", trial),
+                    anyd_helpers.ModelLabel("unetBase_equiv48", "UNet (Equiv)", trial),
                     models.UNet(
                         D,
                         input_keys,
@@ -479,7 +522,7 @@ for D in full_D_range:
         bl_model_list.extend(
             [
                 (
-                    anyd_helpers.ModelLabel("unetBase_groupnorm", trial),
+                    anyd_helpers.ModelLabel("unetBase_groupnorm", "UNet", trial),
                     models.UNet(
                         D,
                         input_keys,
@@ -497,7 +540,7 @@ for D in full_D_range:
                     {},
                 ),
                 (  # this model performs kinda poorly, at best 55% error
-                    anyd_helpers.ModelLabel(f"FNO64_4_modes8", trial),
+                    anyd_helpers.ModelLabel(f"FNO64_4_modes8", "FNO", trial),
                     models.FNOWrapper(
                         D,
                         input_keys,
@@ -511,6 +554,16 @@ for D in full_D_range:
                     {},
                     {
                         "lr": {3: {0: 1e-2, 1: 1e-2, 4: 5e-3, 8: 5e-3}},  # done
+                        **baseline_kwargs,
+                    },
+                    {},
+                ),
+                (
+                    anyd_helpers.ModelLabel(f"LastStepIdentity", "Persistence", trial),
+                    models.LastStepIdentity(D, 1),
+                    {},
+                    {  # needs an lr so it doesn't break, but nothing is learned
+                        "lr": {3: {0: 1e-3, 1: 1e-3, 4: 1e-3, 8: 1e-3, 32: 1e-3, 128: 1e-3}},
                         **baseline_kwargs,
                     },
                     {},
@@ -531,6 +584,7 @@ def get_data_lambda(
     DataLoader[ml.MultiImageDataset],
     DataLoader[ml.MultiImageDataset],
     DataLoader[ml.MultiImageDataset],
+    DataLoader[ml.MultiImageDataset],
     float,
 ]:
     return get_data(
@@ -540,6 +594,7 @@ def get_data_lambda(
         args.convection_coef,
         args.n_timesteps,
         args.subsample,
+        args.rollout_steps,
         n_train,
         n_val,
         n_test,
@@ -563,6 +618,8 @@ anyd_helpers.run_anyd(
     args.finetune_lr_range,
     rescale_list,
     {2: args.batch_train, 3: args.batch_tune},
+    [geom.Losses.L2_REL, geom.Losses.SMSE, geom.Losses.COMPONENT_L2_REL],
+    n_components,
     "Burgers' equation",
     pathlib.Path(args.results_dir) if args.results_dir else None,
 )
